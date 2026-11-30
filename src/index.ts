@@ -46,6 +46,20 @@ const SLACK_ID_CACHE_PREFIX = "slackid:";
 const SLACK_ID_CACHE_TTL_SECONDS = 60 * 60 * 24 * 7;
 const AUTO_APPROVAL_MULTIPLIER = 1.2;
 const MIN_EXPLANATION_LENGTH = 5;
+const RAISED_KEY_PREFIX = "raised:";
+const OVERRIDE_LIFETIME_MS = 45 * 24 * 60 * 60 * 1000;
+const SPEND_LIMIT_READS_BETA = "spend-limit-reads-2026-09-26";
+// Must match the reset entry in wrangler.jsonc triggers.crons.
+const RESET_CRON = "0 6 * * *";
+
+interface RaisedRecord {
+  approvedAt: number;
+}
+
+interface SpendLimit {
+  id: string;
+  scope: { type: string; user_id?: string };
+}
 
 async function fetchPendingRequests(env: Env): Promise<SpendLimitIncreaseRequest[]> {
   const results: SpendLimitIncreaseRequest[] = [];
@@ -271,6 +285,7 @@ async function maybeAutoApprove(
 
   const newAmount = Math.round(parseFloat(currentAmount) * AUTO_APPROVAL_MULTIPLIER);
   await approveRequest(env, request.id, newAmount);
+  await recordRaise(env, request.actor.user_id);
   await postSlackMessage(
     env,
     `✅ Thanks for the context! I've raised your limit by 20%.`,
@@ -292,15 +307,111 @@ async function handleRequest(env: Env, request: SpendLimitIncreaseRequest): Prom
   await maybeAutoApprove(env, request, thread);
 }
 
-export default {
-  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
-    const pending = await fetchPendingRequests(env);
-    for (const request of pending) {
-      try {
-        await handleRequest(env, request);
-      } catch (err) {
-        console.error(`Failed to process request ${request.id}:`, err);
+// Keep the first approval time, so repeated raises don't extend the override's life.
+async function recordRaise(env: Env, userId: string): Promise<void> {
+  const key = `${RAISED_KEY_PREFIX}${userId}`;
+  if (await env.KV.get(key)) return;
+  await env.KV.put(key, JSON.stringify({ approvedAt: Date.now() } satisfies RaisedRecord));
+}
+
+async function fetchUserOverrideIds(env: Env): Promise<Map<string, string>> {
+  const overrides = new Map<string, string>();
+  let page: string | null = null;
+
+  do {
+    const url = new URL("https://api.anthropic.com/v1/organizations/spend_limits");
+    url.searchParams.set("limit", "100");
+    if (page) url.searchParams.set("page", page);
+
+    const res = await fetch(url, {
+      headers: {
+        "x-api-key": env.ANTHROPIC_ADMIN_KEY,
+        "anthropic-version": ANTHROPIC_VERSION,
+        "anthropic-beta": SPEND_LIMIT_READS_BETA,
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`Anthropic API error ${res.status}: ${await res.text()}`);
+    }
+
+    const body = (await res.json()) as AnthropicListResponse<SpendLimit>;
+    for (const limit of body.data) {
+      if (limit.scope.type === "user" && limit.scope.user_id) {
+        overrides.set(limit.scope.user_id, limit.id);
       }
+    }
+    page = body.next_page;
+  } while (page);
+
+  return overrides;
+}
+
+async function deleteSpendLimit(env: Env, spendLimitId: string): Promise<void> {
+  const res = await fetch(`https://api.anthropic.com/v1/organizations/spend_limits/${spendLimitId}`, {
+    method: "DELETE",
+    headers: {
+      "x-api-key": env.ANTHROPIC_ADMIN_KEY,
+      "anthropic-version": ANTHROPIC_VERSION,
+    },
+  });
+  // 404 means it's already gone, which is the outcome we want.
+  if (!res.ok && res.status !== 404) {
+    throw new Error(`Anthropic API error ${res.status}: ${await res.text()}`);
+  }
+}
+
+// Removing a user's override makes them fall back to their group/seat-tier limit.
+async function resetExpiredOverrides(env: Env): Promise<void> {
+  const expired: { key: string; userId: string }[] = [];
+  let cursor: string | undefined;
+
+  do {
+    const list = await env.KV.list({ prefix: RAISED_KEY_PREFIX, cursor });
+    for (const { name } of list.keys) {
+      const stored = await env.KV.get(name);
+      if (!stored) continue;
+      const { approvedAt } = JSON.parse(stored) as RaisedRecord;
+      if (Date.now() - approvedAt >= OVERRIDE_LIFETIME_MS) {
+        expired.push({ key: name, userId: name.slice(RAISED_KEY_PREFIX.length) });
+      }
+    }
+    cursor = list.list_complete ? undefined : list.cursor;
+  } while (cursor);
+
+  if (expired.length === 0) return;
+
+  const overrides = await fetchUserOverrideIds(env);
+  for (const { key, userId } of expired) {
+    try {
+      const overrideId = overrides.get(userId);
+      if (overrideId) {
+        await deleteSpendLimit(env, overrideId);
+        console.log(`Removed spend limit override ${overrideId} for ${userId}`);
+      }
+      await env.KV.delete(key);
+    } catch (err) {
+      console.error(`Failed to reset override for ${userId}:`, err);
+    }
+  }
+}
+
+async function pollRequests(env: Env): Promise<void> {
+  const pending = await fetchPendingRequests(env);
+  for (const request of pending) {
+    try {
+      await handleRequest(env, request);
+    } catch (err) {
+      console.error(`Failed to process request ${request.id}:`, err);
+    }
+  }
+}
+
+export default {
+  async scheduled(controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    if (controller.cron === RESET_CRON) {
+      await resetExpiredOverrides(env);
+    } else {
+      await pollRequests(env);
     }
   },
 } satisfies ExportedHandler<Env>;
