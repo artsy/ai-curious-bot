@@ -133,3 +133,18 @@ The Cron Trigger schedule lives in `wrangler.jsonc` under `triggers.crons`.
 If a requester's email doesn't resolve to a Slack account, step 3 is
 skipped for that request (logged, not auto-approved) since there's no way
 to attribute thread replies to them.
+
+## Override expiry
+
+When the bot approves a request it records `raised:<user_id>` in KV with the
+approval time (the first approval wins, so repeat raises don't extend it). A
+second Cron Trigger (`0 6 * * *`, daily) finds records older than 45 days,
+looks up each user's per-user spend limit override
+(`GET /v1/organizations/spend_limits`, which needs the
+`anthropic-beta: spend-limit-reads-2026-09-26` header) and deletes it, so the
+user falls back to their group/seat-tier limit. A 404 on delete or a missing
+override counts as done. Failures are logged and retried the next day.
+
+**Known gap:** the reset does not check the user's current spend, so someone
+who has spent more than their fallback limit is blocked right after the
+override is removed.
