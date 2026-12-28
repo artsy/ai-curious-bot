@@ -43,6 +43,7 @@ interface SlackMessage {
 const ANTHROPIC_VERSION = "2023-06-01";
 const THREAD_KEY_PREFIX = "thread:";
 const SLACK_ID_CACHE_PREFIX = "slackid:";
+const EMAIL_ALIAS_PREFIX = "alias:";
 const SLACK_ID_CACHE_TTL_SECONDS = 60 * 60 * 24 * 7;
 const AUTO_APPROVAL_MULTIPLIER = 1.2;
 const MIN_EXPLANATION_LENGTH = 5;
@@ -110,7 +111,16 @@ async function approveRequest(env: Env, requestId: string, amountCents: number):
   }
 }
 
-async function lookupSlackUserId(env: Env, email: string): Promise<string | null> {
+// Maps a Claude email to the (different) email the person uses in Slack. Managed by hand via
+// `wrangler kv key put "alias:<claude email>" "<slack email>"`; see README.
+async function resolveSlackEmail(env: Env, email: string): Promise<string> {
+  const alias = await env.KV.get(`${EMAIL_ALIAS_PREFIX}${email.toLowerCase()}`);
+  return alias?.trim() || email;
+}
+
+async function lookupSlackUserId(env: Env, claudeEmail: string): Promise<string | null> {
+  // Resolve the alias before the cache so adding one takes effect despite a cached negative result.
+  const email = await resolveSlackEmail(env, claudeEmail);
   const cacheKey = `${SLACK_ID_CACHE_PREFIX}${email.toLowerCase()}`;
   const cached = await env.KV.get(cacheKey);
   if (cached !== null) {
