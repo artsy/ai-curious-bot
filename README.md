@@ -136,25 +136,15 @@ to attribute thread replies to them.
 
 ## Email aliases
 
-Requesters are matched to Slack by email. If someone's Claude email differs
-from their Slack email (e.g. `jcortes@artnet.com` in Claude,
-`jcortes@artsymail.com` in Slack), map it by hand in KV. The key is the Claude
-email, lowercased; the value is the Slack email:
+Requesters are matched to Slack by email. If someone's Claude and Slack emails
+differ, map the Claude email (lowercased) to the Slack email in KV:
 
 ```bash
-npx wrangler kv key put --binding=KV --remote "alias:jcortes@artnet.com" "jcortes@artsymail.com"
+npx wrangler kv key put --binding=KV --remote "alias:jane@old.example.com" "jane@example.com"
 ```
 
-Aliases have no expiry and take effect on the next run, even if the old email
-previously failed to resolve. Other commands:
-
-```bash
-npx wrangler kv key list --binding=KV --remote --prefix="alias:"
-npx wrangler kv key delete --binding=KV --remote "alias:jcortes@artnet.com"
-```
-
-An alias applies to new requests; a thread already posted without a mention
-isn't fixed retroactively.
+Takes effect on the next run, for new requests only. Use
+`wrangler kv key list --prefix="alias:"` / `key delete` to review or remove.
 
 ## Override expiry
 
