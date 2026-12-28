@@ -134,6 +134,28 @@ If a requester's email doesn't resolve to a Slack account, step 3 is
 skipped for that request (logged, not auto-approved) since there's no way
 to attribute thread replies to them.
 
+## Email aliases
+
+Requesters are matched to Slack by email. If someone's Claude email differs
+from their Slack email (e.g. `jcortes@artnet.com` in Claude,
+`jcortes@artsymail.com` in Slack), map it by hand in KV. The key is the Claude
+email, lowercased; the value is the Slack email:
+
+```bash
+npx wrangler kv key put --binding=KV --remote "alias:jcortes@artnet.com" "jcortes@artsymail.com"
+```
+
+Aliases have no expiry and take effect on the next run, even if the old email
+previously failed to resolve. Other commands:
+
+```bash
+npx wrangler kv key list --binding=KV --remote --prefix="alias:"
+npx wrangler kv key delete --binding=KV --remote "alias:jcortes@artnet.com"
+```
+
+An alias applies to new requests; a thread already posted without a mention
+isn't fixed retroactively.
+
 ## Override expiry
 
 When the bot approves a request it records `raised:<user_id>` in KV with the
