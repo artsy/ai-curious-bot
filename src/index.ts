@@ -120,14 +120,26 @@ async function lookupSlackUserId(env: Env, email: string): Promise<string | null
   const url = new URL("https://slack.com/api/users.lookupByEmail");
   url.searchParams.set("email", email);
 
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${env.SLACK_BOT_TOKEN}` },
-  });
-  const body = (await res.json()) as { ok: boolean; user?: { id: string } };
+  try {
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${env.SLACK_BOT_TOKEN}` },
+    });
+    const body = (await res.json()) as { ok: boolean; error?: string; user?: { id: string } };
 
-  const slackId = body.ok && body.user ? body.user.id : null;
-  await env.KV.put(cacheKey, slackId ?? "none", { expirationTtl: SLACK_ID_CACHE_TTL_SECONDS });
-  return slackId;
+    if (body.ok && body.user) {
+      await env.KV.put(cacheKey, body.user.id, { expirationTtl: SLACK_ID_CACHE_TTL_SECONDS });
+      return body.user.id;
+    }
+    // Only a definitive "no such user" is worth caching; other errors (rate limits, etc.) are transient.
+    if (body.error === "users_not_found") {
+      await env.KV.put(cacheKey, "none", { expirationTtl: SLACK_ID_CACHE_TTL_SECONDS });
+    } else {
+      console.warn(`Slack lookupByEmail failed for ${email}: ${body.error}`);
+    }
+  } catch (err) {
+    console.warn(`Slack lookupByEmail threw for ${email}`, err);
+  }
+  return null;
 }
 
 async function postSlackMessage(env: Env, text: string, threadTs?: string): Promise<string> {
